@@ -72,8 +72,8 @@ export default function SettingsPanel() {
 
         <TableRowGroup title="Oversized videos">
           <TableSwitchRow
-            label="ezgif compress"
-            subLabel="Compress via ezgif.com then send to Discord (no account)"
+            label="Gofile upload"
+            subLabel="Upload oversized files to gofile.io and send the link (shows upload progress)"
             value={storage.fallbackExternal !== false}
             onValueChange={(v: boolean) => {
               if (storage.fallbackExternal !== v) storage.fallbackExternal = v;
@@ -81,7 +81,7 @@ export default function SettingsPanel() {
           />
         </TableRowGroup>
 
-        <TableRowGroup title="Also compress">
+        <TableRowGroup title="Also handle">
           <TableSwitchRow
             label="Videos"
             value={!!storage.compressVideos}
@@ -113,7 +113,7 @@ export default function SettingsPanel() {
           }}
         />
         <FormRow
-          label="ezgif compress"
+          label="Gofile upload"
           trailing={
             <FormSwitch
               value={storage.fallbackExternal !== false}

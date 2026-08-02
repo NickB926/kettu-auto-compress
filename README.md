@@ -1,6 +1,6 @@
 # AutoCompress (Kettu / Revenge / Bunny)
 
-Keeps Discord mobile video uploads under **20MB** (configurable). Oversized clips go through **ezgif.com**’s video compressor, then re-attach to Discord when possible.
+Keeps Discord mobile uploads under a size limit (**default 20MB**). Oversized files are uploaded to **[Gofile](https://gofile.io)** and the download link is posted in chat.
 
 ## Install
 
@@ -8,11 +8,20 @@ Keeps Discord mobile video uploads under **20MB** (configurable). Oversized clip
 https://nickb926.github.io/kettu-auto-compress/AutoCompress
 ```
 
-Refetch after updates. Settings: target MB, enable/disable ezgif, videos/images toggles.
+Refetch after updates.
 
-## Notes
+## Behavior
 
-Pure Kettu plugins can’t ship FFmpeg. ezgif is unofficial site automation and can take 1–3 minutes on large clips.
+1. Files under the limit → normal Discord upload  
+2. Oversized → upload to Gofile with a **progress bar + ETA** in toasts → send `gofile.io/d/…` link  
+
+No account needed for Gofile guest uploads.
+
+## Settings
+
+- Target size (MB)
+- Gofile upload on/off
+- Videos / images toggles
 
 ## Repo
 

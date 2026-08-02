@@ -7,7 +7,7 @@ export type PluginConfig = {
   compressVideos: boolean;
   compressImages: boolean;
   blockOnFail: boolean;
-  /** Oversized videos → ezgif compress, then Discord attach / link */
+  /** Oversized videos → Gofile upload + link (with progress) */
   fallbackExternal: boolean;
 };
 

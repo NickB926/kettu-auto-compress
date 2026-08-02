@@ -8,10 +8,9 @@ import { ensureSettings, maxBytes, MB } from "./config";
 import {
   captureSnapshot,
   uploadExternal,
-  applyLocalToMedia,
-  cacheRemoteFile,
   type FileSnapshot,
 } from "./external";
+import { clearProgress, reportProgress } from "./progress";
 import {
   formatBytes,
   getUploadSize,
@@ -33,7 +32,6 @@ function externalEnabled(): boolean {
 
 function cancelUpload(media: any) {
   try {
-    // Discord uses British spelling; some forks used the US spelling.
     if (typeof media.setStatus === "function") {
       try {
         media.setStatus("CANCELLED");
@@ -48,7 +46,10 @@ function cancelUpload(media: any) {
   } catch {}
 }
 
-function getChannelId(media?: any, snap?: FileSnapshot | null): string | undefined {
+function getChannelId(
+  media?: any,
+  snap?: FileSnapshot | null
+): string | undefined {
   if (media?.channelId) return media.channelId;
   if (snap?.channelId) return snap.channelId;
   try {
@@ -103,14 +104,12 @@ function purgePending(channelId?: string, media?: any) {
   }
 }
 
-
 async function sendLink(channelId: string | undefined, content: string) {
   const MessageSender = findByProps("sendMessage");
   const payload = { content };
 
   if (channelId && MessageSender?.sendMessage) {
     try {
-      // Don't mark as silent / suppress embeds — we want Discord to unfurl the media URL.
       const nonce = Date.now().toString();
       await MessageSender.sendMessage(channelId, payload, void 0, { nonce });
       return true;
@@ -137,15 +136,14 @@ function delay(ms: number) {
 }
 
 /**
- * ezgif remux → Discord attachment when possible.
- * Fallback: post the compressed media URL (ezgif tmp links expire ~1h).
+ * Oversized files → Gofile upload (progress bar + ETA) → post Gofile link.
  */
 async function tryExternal(
   media: any,
   size: number,
   snap: FileSnapshot | null,
-  orig: (...a: any[]) => any,
-  args: any[]
+  _orig: (...a: any[]) => any,
+  _args: any[]
 ): Promise<{ prepResult: any } | "link" | false> {
   if (!externalEnabled()) return false;
   if (!snap?.uri) {
@@ -154,61 +152,36 @@ async function tryExternal(
   }
 
   const channelId = getChannelId(media, snap);
-  const result = await uploadExternal(snap);
-  const limit = maxBytes();
+  const sizeLabel = formatBytes(size) || "file";
 
-  async function attachLocal(
-    localUri: string,
-    localSize?: number
-  ): Promise<{ prepResult: any } | false> {
-    try {
-      applyLocalToMedia(media, localUri, localSize);
-      const prepResult = await orig(...args);
-      return { prepResult };
-    } catch (e) {
-      console.warn("[AutoCompress] Discord re-attach failed:", e);
-      return false;
-    }
-  }
+  reportProgress({
+    phase: `Uploading ${sizeLabel} to Gofile`,
+    percent: 0,
+  });
 
-  const under =
-    !!result.localUri && (!result.localSize || result.localSize <= limit);
+  const result = await uploadExternal(snap, (info) => {
+    reportProgress(info);
+  });
 
-  if (under && result.localUri) {
-    const ok = await attachLocal(result.localUri, result.localSize);
-    if (ok) return ok;
-  }
-
-  // Under-limit remote but cache failed earlier — retry download before link fallback.
-  if (result.link && !result.localUri) {
-    const cached = await cacheRemoteFile(
-      result.link,
-      `ac_ezgif_retry_${Date.now()}.mp4`
-    );
-    if (cached?.uri && (!cached.size || cached.size <= limit)) {
-      const ok = await attachLocal(cached.uri, cached.size || undefined);
-      if (ok) return ok;
-    }
-  }
+  clearProgress();
 
   if (!result.link) {
-    toast(`ezgif failed: ${result.error ?? "unknown"}`);
+    toast(`Gofile failed: ${result.error ?? "unknown"}`);
     cancelUpload(media);
     purgePending(channelId, media);
     return false;
   }
 
-  // Link fallback (ezgif tmp URLs expire ~1h — prefer Discord attach above).
   cancelUpload(media);
   purgePending(channelId, media);
   setTimeout(() => purgePending(channelId, media), 250);
   setTimeout(() => purgePending(channelId, media), 1000);
-  await delay(700);
+  await delay(500);
   await sendLink(channelId, result.link.trim());
   purgePending(channelId, media);
+  toast("Sent Gofile link");
   return "link";
 }
-
 
 async function handleCompress(
   media: any,
@@ -221,7 +194,6 @@ async function handleCompress(
   const video = isVideoUpload(media);
   const image = isImageUpload(media);
 
-  // Capture URI BEFORE Discord touches the file (compress often invalidates it).
   const snap = captureSnapshot(media);
   try {
     media[SNAP_KEY] = snap;
@@ -237,7 +209,7 @@ async function handleCompress(
 
   if (size > 0 && size <= hardLimit) return orig(...args);
 
-  // Oversized: ezgif first while the URI is still valid.
+  // Oversized: Gofile while URI is still valid.
   if (externalEnabled()) {
     const outcome = await tryExternal(
       media,
@@ -274,7 +246,7 @@ async function handleCompress(
 
     if (settings.blockOnFail) {
       toast(
-        `Still ${formatBytes(size) || "too big"} — blocked (ezgif also failed)`
+        `Still ${formatBytes(size) || "too big"} — blocked (Gofile also failed)`
       );
       cancelUpload(media);
       return null;
@@ -372,11 +344,11 @@ export function patchUploader(): () => void {
           before("handleError", CloudUpload.prototype, function (args) {
             if (args?.[0] != 40005 && args?.[0] !== "40005") return;
             const self = this;
-            const snap: FileSnapshot | null = self?.[SNAP_KEY] ?? captureSnapshot(self);
+            const snap: FileSnapshot | null =
+              self?.[SNAP_KEY] ?? captureSnapshot(self);
 
-            // Recover: Discord API rejected after our pipe — try external now.
             if (externalEnabled()) {
-              toast("Discord rejected file — recovering via ezgif…");
+              toast("Discord rejected file — uploading to Gofile…");
               tryExternal(
                 self,
                 getUploadSize(self) || snap?.size || 0,
@@ -387,7 +359,9 @@ export function patchUploader(): () => void {
                 console.warn("[AutoCompress] 40005 recovery failed:", e)
               );
             } else {
-              toast("Discord rejected (over limit). Enable ezgif compress in settings.");
+              toast(
+                "Discord rejected (over limit). Enable Gofile upload in settings."
+              );
             }
             setTimeout(() => purgePending(getChannelId(self, snap), self), 300);
           })
@@ -434,6 +408,7 @@ export function patchUploader(): () => void {
   }
 
   return () => {
+    clearProgress();
     for (const u of unpatches) {
       try {
         u();
