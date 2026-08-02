@@ -21,8 +21,12 @@ export type UploadResult = {
 
 export type ProgressInfo = {
   phase: string;
+  /** 0–100 when measured; ignore when indeterminate */
   percent: number;
+  /** No real byte progress yet — UI should show elapsed time only */
+  indeterminate?: boolean;
   etaSecs?: number;
+  elapsedSecs?: number;
   loaded?: number;
   total?: number;
 };
