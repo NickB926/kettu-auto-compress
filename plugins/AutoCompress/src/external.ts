@@ -192,86 +192,112 @@ type UploadAttempt = {
   knownSize: number;
 };
 
-function emitProgress(
-  onProgress: ProgressCb | undefined,
-  phase: string,
-  loaded: number,
-  total: number,
-  started: number
-) {
-  const t = Math.max(total, 1);
-  const percent = Math.min(99, (loaded / t) * 100);
-  const elapsed = (Date.now() - started) / 1000;
-  const speed = elapsed > 0.25 ? loaded / elapsed : 0;
-  const etaSecs = speed > 0 ? Math.max(0, (t - loaded) / speed) : undefined;
-  onProgress?.({
-    phase,
-    percent,
-    etaSecs,
-    loaded,
-    total: t,
-  });
+/** Smooth ETA from recent upload speed (bytes/sec). */
+function createSpeedTracker() {
+  let ema = 0;
+  let lastLoaded = 0;
+  let lastAt = 0;
+  return {
+    sample(loaded: number, now = Date.now()) {
+      if (lastAt > 0 && now > lastAt) {
+        const dt = (now - lastAt) / 1000;
+        const dBytes = loaded - lastLoaded;
+        if (dt > 0.05 && dBytes >= 0) {
+          const inst = dBytes / dt;
+          ema = ema > 0 ? ema * 0.7 + inst * 0.3 : inst;
+        }
+      }
+      lastLoaded = loaded;
+      lastAt = now;
+      return ema;
+    },
+    eta(remaining: number) {
+      if (ema <= 1024) return undefined; // wait until we have ~1KB/s signal
+      return Math.max(0, remaining / ema);
+    },
+  };
 }
 
-/** XHR upload with byte progress when the runtime supports it. */
+/**
+ * XHR upload — percent/ETA only from real upload.onprogress events.
+ * No fake timers inventing progress.
+ */
 function xhrUpload(
   attempt: UploadAttempt,
   onProgress?: ProgressCb
 ): Promise<UploadResult> {
   const started = Date.now();
   let lastEmit = 0;
+  let sawRealProgress = false;
+  const speed = createSpeedTracker();
 
   return new Promise((resolve) => {
+    let elapsedTimer: ReturnType<typeof setInterval> | null = null;
+
     try {
       const xhr = new XMLHttpRequest();
       xhr.open("POST", attempt.endpoint);
       xhr.timeout = 600_000;
 
-      const bump = (loaded: number, total: number) => {
-        const now = Date.now();
-        if (now - lastEmit < 300 && loaded < total) return;
-        lastEmit = now;
-        emitProgress(onProgress, "Uploading to Gofile", loaded, total, started);
-      };
+      // Until first real byte event: honest "still working" (elapsed only).
+      elapsedTimer = setInterval(() => {
+        if (sawRealProgress) return;
+        onProgress?.({
+          phase: "Uploading to Gofile",
+          percent: 0,
+          indeterminate: true,
+          elapsedSecs: (Date.now() - started) / 1000,
+          total: attempt.knownSize || undefined,
+          loaded: 0,
+        });
+      }, 1000);
 
       xhr.upload.onprogress = (evt: ProgressEvent) => {
         const total =
           evt.lengthComputable && evt.total > 0
             ? evt.total
-            : attempt.knownSize || evt.loaded;
-        bump(evt.loaded, total);
+            : attempt.knownSize > 0
+              ? attempt.knownSize
+              : 0;
+        if (total <= 0 && evt.loaded <= 0) return;
+
+        sawRealProgress = true;
+        const now = Date.now();
+        if (now - lastEmit < 250 && evt.loaded < total) return;
+        lastEmit = now;
+
+        const useTotal = total > 0 ? total : Math.max(evt.loaded, 1);
+        const loaded = Math.min(evt.loaded, useTotal);
+        speed.sample(loaded, now);
+        const remaining = Math.max(0, useTotal - loaded);
+        const percent = Math.min(99, (loaded / useTotal) * 100);
+
+        onProgress?.({
+          phase: "Uploading to Gofile",
+          percent,
+          indeterminate: false,
+          etaSecs: speed.eta(remaining),
+          elapsedSecs: (now - started) / 1000,
+          loaded,
+          total: useTotal,
+        });
       };
 
-      // Some RN builds never fire upload.onprogress — pulse from known size.
-      const pulse = setInterval(() => {
-        if (attempt.knownSize <= 0) {
-          const fake = Math.min(90, ((Date.now() - started) / 1000) * 3);
-          bump((fake / 100) * 50_000_000, 50_000_000);
-          return;
-        }
-        // Soft estimate if no real events yet
-        const elapsed = (Date.now() - started) / 1000;
-        const est = Math.min(
-          attempt.knownSize * 0.92,
-          elapsed * (attempt.knownSize / 45)
-        );
-        bump(est, attempt.knownSize);
-      }, 700);
-
       const finish = (result: UploadResult) => {
-        clearInterval(pulse);
+        if (elapsedTimer) clearInterval(elapsedTimer);
         resolve(result);
       };
 
       xhr.onload = () => {
-        clearInterval(pulse);
         const text = String(xhr.responseText ?? "");
         const parsed = parseGofileResponse(text, xhr.status);
         if (parsed.link) {
           onProgress?.({
             phase: "Gofile upload complete",
             percent: 100,
+            indeterminate: false,
             etaSecs: 0,
+            elapsedSecs: (Date.now() - started) / 1000,
             loaded: attempt.knownSize || undefined,
             total: attempt.knownSize || undefined,
           });
@@ -291,9 +317,17 @@ function xhrUpload(
           error: "Gofile upload timed out",
         });
 
-      bump(0, attempt.knownSize || 1);
+      onProgress?.({
+        phase: "Uploading to Gofile",
+        percent: 0,
+        indeterminate: true,
+        elapsedSecs: 0,
+        total: attempt.knownSize || undefined,
+        loaded: 0,
+      });
       xhr.send(attempt.form as any);
     } catch (e: any) {
+      if (elapsedTimer) clearInterval(elapsedTimer);
       resolve({
         link: null,
         host: "gofile",
@@ -303,26 +337,31 @@ function xhrUpload(
   });
 }
 
-/** fetch() upload — often works on RN when XHR FormData fails. */
+/**
+ * fetch() has no upload progress on RN — show elapsed time only (no fake %).
+ */
 async function fetchUpload(
   attempt: UploadAttempt,
   onProgress?: ProgressCb
 ): Promise<UploadResult> {
   const started = Date.now();
-  let tick = 0;
   const pulse = setInterval(() => {
-    tick += 1;
-    const total = attempt.knownSize || 40 * 1024 * 1024;
-    const est = Math.min(total * 0.95, (tick / 40) * total);
-    emitProgress(onProgress, "Uploading to Gofile", est, total, started);
-  }, 600);
+    onProgress?.({
+      phase: "Uploading to Gofile",
+      percent: 0,
+      indeterminate: true,
+      elapsedSecs: (Date.now() - started) / 1000,
+      total: attempt.knownSize || undefined,
+    });
+  }, 1000);
 
   try {
     onProgress?.({
       phase: "Uploading to Gofile",
-      percent: 1,
+      percent: 0,
+      indeterminate: true,
+      elapsedSecs: 0,
       total: attempt.knownSize || undefined,
-      loaded: 0,
     });
     const res = await fetch(attempt.endpoint, {
       method: "POST",
@@ -335,7 +374,9 @@ async function fetchUpload(
       onProgress?.({
         phase: "Gofile upload complete",
         percent: 100,
+        indeterminate: false,
         etaSecs: 0,
+        elapsedSecs: (Date.now() - started) / 1000,
       });
     }
     return parsed;
@@ -350,9 +391,8 @@ async function fetchUpload(
 }
 
 /**
- * Anonymous Gofile upload.
- * Tries URI FormData + blob FormData across global/store endpoints,
- * with XHR then fetch — Discord RN often breaks one of these paths.
+ * Prefer reading the file to a Blob then XHR (real byte progress).
+ * Fall back to URI FormData / fetch if needed.
  */
 export async function uploadToGofile(
   snap: FileSnapshot,
@@ -361,71 +401,32 @@ export async function uploadToGofile(
   const filename = withExtension(snap.filename || "upload", snap.mimeType);
   const mime = normalizeMime(snap.mimeType, filename);
   const endpoints = await listGofileEndpoints();
-
-  onProgress?.({
-    phase: "Starting Gofile upload",
-    percent: 0,
-    total: snap.size || undefined,
-    loaded: 0,
-  });
-
   const errors: string[] = [];
 
-  // Strategy A: RN file URI parts (cheap, may fail on some Discord builds)
-  for (const endpoint of endpoints) {
-    const form = new FormData();
-    form.append("file", filePart(snap, filename, mime));
-    const attempt = {
-      endpoint,
-      form,
-      knownSize: snap.size || 0,
-    };
-
-    onProgress?.({
-      phase: "Uploading to Gofile",
-      percent: 2,
-      total: snap.size || undefined,
-      loaded: 0,
-    });
-
-    let result = await xhrUpload(attempt, onProgress);
-    if (result.link) return result;
-    errors.push(result.error || "xhr fail");
-
-    // Rebuild form — body may be consumed
-    const form2 = new FormData();
-    form2.append("file", filePart(snap, filename, mime));
-    result = await fetchUpload(
-      { endpoint, form: form2, knownSize: snap.size || 0 },
-      onProgress
-    );
-    if (result.link) return result;
-    errors.push(result.error || "fetch fail");
-  }
-
-  // Strategy B: read local file into a Blob first (more reliable on RN)
   onProgress?.({
-    phase: "Reading video for Gofile…",
-    percent: 3,
+    phase: "Preparing Gofile upload",
+    percent: 0,
+    indeterminate: true,
+    elapsedSecs: 0,
+  });
+
+  // Best path for accurate progress: Blob + XHR
+  onProgress?.({
+    phase: "Reading video…",
+    percent: 0,
+    indeterminate: true,
+    elapsedSecs: 0,
   });
   const local = await readLocalBlob(snap);
   if (local?.blob) {
     const knownSize = local.size || snap.size || 0;
-    for (const endpoint of endpoints.slice(0, 2)) {
+    for (const endpoint of endpoints.slice(0, 3)) {
       const form = new FormData();
       try {
-        // Prefer Blob+filename when supported
         form.append("file", local.blob, filename);
       } catch {
         form.append("file", local.blob as any);
       }
-
-      onProgress?.({
-        phase: "Uploading to Gofile",
-        percent: 5,
-        total: knownSize || undefined,
-        loaded: 0,
-      });
 
       let result = await xhrUpload(
         { endpoint, form, knownSize },
@@ -448,7 +449,28 @@ export async function uploadToGofile(
       errors.push(result.error || "blob-fetch fail");
     }
   } else {
-    errors.push("could not read local file blob");
+    errors.push("could not read local file");
+  }
+
+  // Fallback: URI FormData (progress may stay indeterminate)
+  for (const endpoint of endpoints.slice(0, 2)) {
+    const form = new FormData();
+    form.append("file", filePart(snap, filename, mime));
+    let result = await xhrUpload(
+      { endpoint, form, knownSize: snap.size || 0 },
+      onProgress
+    );
+    if (result.link) return result;
+    errors.push(result.error || "uri-xhr fail");
+
+    const form2 = new FormData();
+    form2.append("file", filePart(snap, filename, mime));
+    result = await fetchUpload(
+      { endpoint, form: form2, knownSize: snap.size || 0 },
+      onProgress
+    );
+    if (result.link) return result;
+    errors.push(result.error || "uri-fetch fail");
   }
 
   return {

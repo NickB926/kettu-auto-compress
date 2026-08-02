@@ -1,6 +1,6 @@
 {
   "name": "AutoCompress",
-  "description": "Oversized → Gofile link with upload progress. v3.1",
+  "description": "Oversized → Gofile; real byte progress when available. v3.2",
   "authors": [
     {
       "name": "NickB926",
