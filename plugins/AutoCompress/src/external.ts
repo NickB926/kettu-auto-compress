@@ -20,11 +20,8 @@ export type UploadResult = {
 };
 
 export type ProgressInfo = {
-  /** Short status label, e.g. "Uploading to Gofile" */
   phase: string;
-  /** 0–100 */
   percent: number;
-  /** Estimated seconds remaining (upload bytes based) */
   etaSecs?: number;
   loaded?: number;
   total?: number;
@@ -73,7 +70,8 @@ function withExtension(filename: string, mimeType: string): string {
   if (/\.[a-z0-9]{2,5}$/i.test(filename)) return filename;
   const mime = (mimeType || "").toLowerCase();
   if (mime.includes("mp4") || mime.includes("video")) return `${filename}.mp4`;
-  if (mime.includes("quicktime") || mime.includes("mov")) return `${filename}.mov`;
+  if (mime.includes("quicktime") || mime.includes("mov"))
+    return `${filename}.mov`;
   return `${filename}.mp4`;
 }
 
@@ -108,144 +106,193 @@ function filePart(snap: FileSnapshot, filename: string, mime: string) {
   return { uri: snap.uri, name: filename, type: mime } as any;
 }
 
-/** ASCII progress bar for toasts / overlays. */
-export function formatProgressBar(percent: number, width = 12): string {
+export function formatProgressBar(percent: number, width = 10): string {
   const p = Math.max(0, Math.min(100, Math.round(percent)));
   const filled = Math.round((p / 100) * width);
-  return `[${"█".repeat(filled)}${"░".repeat(width - filled)}] ${p}%`;
+  return `[${"#".repeat(filled)}${"-".repeat(width - filled)}] ${p}%`;
 }
 
 export function formatEta(etaSecs?: number): string {
   if (etaSecs == null || !Number.isFinite(etaSecs)) return "";
-  if (etaSecs < 1) return "~0s left";
-  if (etaSecs < 60) return `~${Math.ceil(etaSecs)}s left`;
+  if (etaSecs < 1) return "~0s";
+  if (etaSecs < 60) return `~${Math.ceil(etaSecs)}s`;
   const m = Math.floor(etaSecs / 60);
   const s = Math.ceil(etaSecs % 60);
-  return `~${m}m ${s}s left`;
+  return `~${m}m${s}s`;
 }
 
-async function getGofileUploadUrl(): Promise<string> {
-  // Official global endpoint (creates guest account automatically).
-  // Prefer this over legacy store hosts — more reliable for anonymous uploads.
+async function listGofileEndpoints(): Promise<string[]> {
+  const urls = ["https://upload.gofile.io/uploadfile"];
   try {
     const res = await fetch("https://api.gofile.io/servers");
     const json = await res.json().catch(() => null);
     const servers = json?.data?.servers;
-    if (Array.isArray(servers) && servers.length > 0) {
-      // Newer API may list regional upload proxies as upload-* names.
-      const preferred =
-        servers.find((s: any) =>
-          String(s?.name ?? "").startsWith("upload")
-        ) ?? servers[0];
-      const name = preferred?.name;
-      if (typeof name === "string" && name.startsWith("upload")) {
-        return `https://${name}.gofile.io/uploadfile`;
+    if (Array.isArray(servers)) {
+      for (const s of servers.slice(0, 4)) {
+        const name = s?.name;
+        if (typeof name === "string" && name) {
+          urls.push(`https://${name}.gofile.io/contents/uploadfile`);
+        }
       }
     }
   } catch {}
-  return "https://upload.gofile.io/uploadfile";
+  return [...new Set(urls)];
 }
 
-/**
- * Anonymous Gofile upload with XHR progress (percent + ETA).
- * Returns the public download page URL.
- */
-export async function uploadToGofile(
-  snap: FileSnapshot,
+function parseGofileResponse(
+  text: string,
+  status: number
+): UploadResult {
+  let json: any;
+  try {
+    json = JSON.parse(text);
+  } catch {}
+
+  const page =
+    cleanHostedUrl(json?.data?.downloadPage) ||
+    cleanHostedUrl(json?.data?.download_page) ||
+    cleanHostedUrl(json?.downloadPage);
+
+  if ((json?.status === "ok" || status === 200) && page) {
+    return { link: page, host: "gofile" };
+  }
+
+  if (status < 200 || status >= 300) {
+    return {
+      link: null,
+      host: "gofile",
+      error: `Gofile HTTP ${status}: ${(text || "").slice(0, 100)}`,
+    };
+  }
+
+  return {
+    link: null,
+    host: "gofile",
+    error: `Gofile: ${json?.status || "bad response"} ${(text || "").slice(0, 80)}`,
+  };
+}
+
+async function readLocalBlob(
+  snap: FileSnapshot
+): Promise<{ blob: any; size: number } | null> {
+  try {
+    const res = await fetch(snap.uri);
+    if (!res.ok) return null;
+    const blob: any = await res.blob();
+    const size = Number(blob?.size ?? snap.size ?? 0);
+    return { blob, size };
+  } catch {
+    return null;
+  }
+}
+
+type UploadAttempt = {
+  endpoint: string;
+  form: FormData;
+  knownSize: number;
+};
+
+function emitProgress(
+  onProgress: ProgressCb | undefined,
+  phase: string,
+  loaded: number,
+  total: number,
+  started: number
+) {
+  const t = Math.max(total, 1);
+  const percent = Math.min(99, (loaded / t) * 100);
+  const elapsed = (Date.now() - started) / 1000;
+  const speed = elapsed > 0.25 ? loaded / elapsed : 0;
+  const etaSecs = speed > 0 ? Math.max(0, (t - loaded) / speed) : undefined;
+  onProgress?.({
+    phase,
+    percent,
+    etaSecs,
+    loaded,
+    total: t,
+  });
+}
+
+/** XHR upload with byte progress when the runtime supports it. */
+function xhrUpload(
+  attempt: UploadAttempt,
   onProgress?: ProgressCb
 ): Promise<UploadResult> {
-  const filename = withExtension(snap.filename || "upload", snap.mimeType);
-  const mime = normalizeMime(snap.mimeType, filename);
-  const endpoint = await getGofileUploadUrl();
-
-  onProgress?.({ phase: "Starting Gofile upload", percent: 0 });
-
-  const form = new FormData();
-  form.append("file", filePart(snap, filename, mime));
-
   const started = Date.now();
   let lastEmit = 0;
 
-  return await new Promise((resolve) => {
+  return new Promise((resolve) => {
     try {
       const xhr = new XMLHttpRequest();
-      xhr.open("POST", endpoint);
-      xhr.timeout = 600_000; // large videos
+      xhr.open("POST", attempt.endpoint);
+      xhr.timeout = 600_000;
+
+      const bump = (loaded: number, total: number) => {
+        const now = Date.now();
+        if (now - lastEmit < 300 && loaded < total) return;
+        lastEmit = now;
+        emitProgress(onProgress, "Uploading to Gofile", loaded, total, started);
+      };
 
       xhr.upload.onprogress = (evt: ProgressEvent) => {
-        if (!evt.lengthComputable || evt.total <= 0) return;
-        const now = Date.now();
-        // Throttle UI updates (~4/sec).
-        if (now - lastEmit < 250 && evt.loaded < evt.total) return;
-        lastEmit = now;
+        const total =
+          evt.lengthComputable && evt.total > 0
+            ? evt.total
+            : attempt.knownSize || evt.loaded;
+        bump(evt.loaded, total);
+      };
 
-        const percent = (evt.loaded / evt.total) * 100;
-        const elapsed = (now - started) / 1000;
-        const speed = elapsed > 0.2 ? evt.loaded / elapsed : 0;
-        const remaining = Math.max(0, evt.total - evt.loaded);
-        const etaSecs = speed > 0 ? remaining / speed : undefined;
+      // Some RN builds never fire upload.onprogress — pulse from known size.
+      const pulse = setInterval(() => {
+        if (attempt.knownSize <= 0) {
+          const fake = Math.min(90, ((Date.now() - started) / 1000) * 3);
+          bump((fake / 100) * 50_000_000, 50_000_000);
+          return;
+        }
+        // Soft estimate if no real events yet
+        const elapsed = (Date.now() - started) / 1000;
+        const est = Math.min(
+          attempt.knownSize * 0.92,
+          elapsed * (attempt.knownSize / 45)
+        );
+        bump(est, attempt.knownSize);
+      }, 700);
 
-        onProgress?.({
-          phase: "Uploading to Gofile",
-          percent,
-          etaSecs,
-          loaded: evt.loaded,
-          total: evt.total,
-        });
+      const finish = (result: UploadResult) => {
+        clearInterval(pulse);
+        resolve(result);
       };
 
       xhr.onload = () => {
+        clearInterval(pulse);
         const text = String(xhr.responseText ?? "");
-        let json: any;
-        try {
-          json = JSON.parse(text);
-        } catch {}
-
-        if (xhr.status < 200 || xhr.status >= 300) {
-          resolve({
-            link: null,
-            host: "gofile",
-            error: `Gofile HTTP ${xhr.status}: ${text.slice(0, 120)}`,
-          });
-          return;
-        }
-
-        const page =
-          cleanHostedUrl(json?.data?.downloadPage) ||
-          cleanHostedUrl(json?.data?.download_page) ||
-          cleanHostedUrl(json?.downloadPage);
-
-        if (json?.status === "ok" && page) {
+        const parsed = parseGofileResponse(text, xhr.status);
+        if (parsed.link) {
           onProgress?.({
             phase: "Gofile upload complete",
             percent: 100,
             etaSecs: 0,
+            loaded: attempt.knownSize || undefined,
+            total: attempt.knownSize || undefined,
           });
-          resolve({ link: page, host: "gofile" });
-          return;
         }
-
-        resolve({
-          link: null,
-          host: "gofile",
-          error: `Gofile: ${json?.status || "bad response"} ${text.slice(0, 100)}`,
-        });
+        finish(parsed);
       };
-
       xhr.onerror = () =>
-        resolve({
+        finish({
           link: null,
           host: "gofile",
-          error: "Gofile network error",
+          error: `Gofile network error (${attempt.endpoint.replace("https://", "")})`,
         });
       xhr.ontimeout = () =>
-        resolve({
+        finish({
           link: null,
           host: "gofile",
           error: "Gofile upload timed out",
         });
 
-      xhr.send(form as any);
+      bump(0, attempt.knownSize || 1);
+      xhr.send(attempt.form as any);
     } catch (e: any) {
       resolve({
         link: null,
@@ -256,7 +303,161 @@ export async function uploadToGofile(
   });
 }
 
-/** @deprecated kept for Discord re-attach helpers if needed */
+/** fetch() upload — often works on RN when XHR FormData fails. */
+async function fetchUpload(
+  attempt: UploadAttempt,
+  onProgress?: ProgressCb
+): Promise<UploadResult> {
+  const started = Date.now();
+  let tick = 0;
+  const pulse = setInterval(() => {
+    tick += 1;
+    const total = attempt.knownSize || 40 * 1024 * 1024;
+    const est = Math.min(total * 0.95, (tick / 40) * total);
+    emitProgress(onProgress, "Uploading to Gofile", est, total, started);
+  }, 600);
+
+  try {
+    onProgress?.({
+      phase: "Uploading to Gofile",
+      percent: 1,
+      total: attempt.knownSize || undefined,
+      loaded: 0,
+    });
+    const res = await fetch(attempt.endpoint, {
+      method: "POST",
+      body: attempt.form,
+    } as any);
+    const text = await res.text();
+    clearInterval(pulse);
+    const parsed = parseGofileResponse(text, res.status);
+    if (parsed.link) {
+      onProgress?.({
+        phase: "Gofile upload complete",
+        percent: 100,
+        etaSecs: 0,
+      });
+    }
+    return parsed;
+  } catch (e: any) {
+    clearInterval(pulse);
+    return {
+      link: null,
+      host: "gofile",
+      error: `Gofile fetch error: ${String(e?.message ?? e).slice(0, 80)}`,
+    };
+  }
+}
+
+/**
+ * Anonymous Gofile upload.
+ * Tries URI FormData + blob FormData across global/store endpoints,
+ * with XHR then fetch — Discord RN often breaks one of these paths.
+ */
+export async function uploadToGofile(
+  snap: FileSnapshot,
+  onProgress?: ProgressCb
+): Promise<UploadResult> {
+  const filename = withExtension(snap.filename || "upload", snap.mimeType);
+  const mime = normalizeMime(snap.mimeType, filename);
+  const endpoints = await listGofileEndpoints();
+
+  onProgress?.({
+    phase: "Starting Gofile upload",
+    percent: 0,
+    total: snap.size || undefined,
+    loaded: 0,
+  });
+
+  const errors: string[] = [];
+
+  // Strategy A: RN file URI parts (cheap, may fail on some Discord builds)
+  for (const endpoint of endpoints) {
+    const form = new FormData();
+    form.append("file", filePart(snap, filename, mime));
+    const attempt = {
+      endpoint,
+      form,
+      knownSize: snap.size || 0,
+    };
+
+    onProgress?.({
+      phase: "Uploading to Gofile",
+      percent: 2,
+      total: snap.size || undefined,
+      loaded: 0,
+    });
+
+    let result = await xhrUpload(attempt, onProgress);
+    if (result.link) return result;
+    errors.push(result.error || "xhr fail");
+
+    // Rebuild form — body may be consumed
+    const form2 = new FormData();
+    form2.append("file", filePart(snap, filename, mime));
+    result = await fetchUpload(
+      { endpoint, form: form2, knownSize: snap.size || 0 },
+      onProgress
+    );
+    if (result.link) return result;
+    errors.push(result.error || "fetch fail");
+  }
+
+  // Strategy B: read local file into a Blob first (more reliable on RN)
+  onProgress?.({
+    phase: "Reading video for Gofile…",
+    percent: 3,
+  });
+  const local = await readLocalBlob(snap);
+  if (local?.blob) {
+    const knownSize = local.size || snap.size || 0;
+    for (const endpoint of endpoints.slice(0, 2)) {
+      const form = new FormData();
+      try {
+        // Prefer Blob+filename when supported
+        form.append("file", local.blob, filename);
+      } catch {
+        form.append("file", local.blob as any);
+      }
+
+      onProgress?.({
+        phase: "Uploading to Gofile",
+        percent: 5,
+        total: knownSize || undefined,
+        loaded: 0,
+      });
+
+      let result = await xhrUpload(
+        { endpoint, form, knownSize },
+        onProgress
+      );
+      if (result.link) return result;
+      errors.push(result.error || "blob-xhr fail");
+
+      const form2 = new FormData();
+      try {
+        form2.append("file", local.blob, filename);
+      } catch {
+        form2.append("file", local.blob as any);
+      }
+      result = await fetchUpload(
+        { endpoint, form: form2, knownSize },
+        onProgress
+      );
+      if (result.link) return result;
+      errors.push(result.error || "blob-fetch fail");
+    }
+  } else {
+    errors.push("could not read local file blob");
+  }
+
+  return {
+    link: null,
+    host: "gofile",
+    error: errors.filter(Boolean).slice(-2).join(" | ") || "Gofile failed",
+  };
+}
+
 export async function cacheRemoteFile(
   url: string,
   filename: string
