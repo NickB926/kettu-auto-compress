@@ -205,12 +205,8 @@ async function handleCompress(
   let size = await resolveUploadSize(media);
   if (snap && (!snap.size || snap.size <= 0) && size > 0) snap.size = size;
 
-  if (!cares) return orig(...args);
-
-  if (size > 0 && size <= hardLimit) return orig(...args);
-
-  // Oversized: Gofile while URI is still valid.
-  if (externalEnabled()) {
+  // Oversized anything → Gofile first (kills Nitro size popup path).
+  if (externalEnabled() && size > hardLimit) {
     const outcome = await tryExternal(
       media,
       size || snap?.size || 0,
@@ -223,6 +219,10 @@ async function handleCompress(
       return outcome.prepResult;
     }
   }
+
+  if (!cares) return orig(...args);
+
+  if (size > 0 && size <= hardLimit) return orig(...args);
 
   try {
     const result = await compressUpload(media, orig, args, hardLimit);
@@ -276,25 +276,119 @@ async function handleCompress(
   }
 }
 
+/** Far above Nitro's 500 MB so Discord never blocks the attach flow. */
+const CLIENT_SIZE_CEILING = 50 * 1024 * MB;
+
+function inflateUploadLimits(bag: any) {
+  if (!bag || typeof bag !== "object") return;
+  try {
+    bag.maxFileSize = CLIENT_SIZE_CEILING;
+    bag.fileSizeLimit = CLIENT_SIZE_CEILING;
+    bag.maxSize = CLIENT_SIZE_CEILING;
+    bag.sizeLimit = CLIENT_SIZE_CEILING;
+    if (bag.limits && typeof bag.limits === "object") {
+      bag.limits.fileSize = CLIENT_SIZE_CEILING;
+      bag.limits.maxFileSize = CLIENT_SIZE_CEILING;
+      bag.limits.attachmentSize = CLIENT_SIZE_CEILING;
+    }
+  } catch {}
+}
+
+function looksLikeSizeUpsell(value: unknown): boolean {
+  try {
+    if (typeof value === "string") {
+      return /MAX_FILE_SIZE|FILE_SIZE|FILE_UPLOAD|UPLOAD_LIMIT|ATTACHMENT_SIZE|too large|file is too|upload.?limit|500\s*MB|250\s*MB|25\s*MB|10\s*MB|8\s*MB|nitro|PremiumUpsell|FileSize/i.test(
+        value
+      );
+    }
+    // ActionSheet openLazy(comp, key, props) — key is often enough.
+    if (Array.isArray(value)) {
+      for (const part of value) {
+        if (typeof part === "string" && looksLikeSizeUpsell(part)) return true;
+        if (part && typeof part === "object" && looksLikeSizeUpsell(part))
+          return true;
+      }
+    }
+    const blob =
+      JSON.stringify(value, (_k, v) => {
+        if (typeof v === "function") return undefined;
+        if (typeof v === "symbol") return undefined;
+        return v;
+      }) ?? "";
+    return /MAX_FILE_SIZE|FILE_SIZE_LIMIT|FILE_UPLOAD_LIMIT|UPLOAD_SIZE|ATTACHMENT_SIZE|too large|file is too|upload.?limit|500\s*MB|250\s*MB|25\s*MB|10\s*MB|8\s*MB|nitro.?upload|get\s*nitro|file size|attachment size|PremiumUpsell|FileSizeLimit|UploadLimit/i.test(
+      blob
+    );
+  } catch {
+    return false;
+  }
+}
+
+function forceHugeLimit(mod: any, key: string, unpatches: Array<() => void>) {
+  if (!mod || !(key in mod)) return;
+  if (typeof mod[key] === "function") {
+    unpatches.push(
+      instead(key, mod, function () {
+        return CLIENT_SIZE_CEILING;
+      })
+    );
+    try {
+      mod[key] = function () {
+        return CLIENT_SIZE_CEILING;
+      };
+    } catch {}
+  } else if (typeof mod[key] === "number") {
+    try {
+      mod[key] = CLIENT_SIZE_CEILING;
+    } catch {}
+  }
+}
+
+function forceFalse(mod: any, key: string, unpatches: Array<() => void>) {
+  if (!mod || typeof mod[key] !== "function") return;
+  unpatches.push(
+    instead(key, mod, function () {
+      return false;
+    })
+  );
+}
+
+function forceTrue(mod: any, key: string, unpatches: Array<() => void>) {
+  if (!mod || typeof mod[key] !== "function") return;
+  unpatches.push(
+    instead(key, mod, function () {
+      return true;
+    })
+  );
+}
+
+function patchSizeModule(mod: any, unpatches: Array<() => void>) {
+  if (!mod || typeof mod !== "object") return;
+  for (const key of Object.keys(mod)) {
+    if (
+      /max.?file.?size|file.?size.?limit|attachment.?size|upload.?size|getUserMaxFileSize|getMaxAttachmentSize|getMaxUploadSize|NitroMaxFileSize|MAX_FILE_SIZE/i.test(
+        key
+      )
+    ) {
+      forceHugeLimit(mod, key, unpatches);
+    }
+    if (
+      /hasFilesExceeding|filesExceed|areFilesTooLarge|shouldShowFileSize|shouldShowNitroUpsell|isFileTooLarge|exceedsMaxFileSize|filesAreTooLarge/i.test(
+        key
+      )
+    ) {
+      forceFalse(mod, key, unpatches);
+    }
+    if (/canUseIncreasedAttachmentSize|canUploadLarge|hasPremiumUpload/i.test(key)) {
+      forceTrue(mod, key, unpatches);
+    }
+  }
+}
+
 /**
  * Discord shows the Nitro / free-tier size modal before our upload hook runs.
- * Raise every client-side size check so that popup never appears; oversized
- * files still go through handleCompress → Gofile.
+ * Raise every client-side size check and kill the upsell sheet/alert.
  */
 function patchClientSizeLimits(unpatches: Array<() => void>) {
-  // Far above Nitro's 500 MB so Discord never blocks the attach flow.
-  const BIG = 50 * 1024 * MB;
-  const sizeKeys = [
-    "getUserMaxFileSize",
-    "getMaxFileSize",
-    "getMaxAttachmentSize",
-    "getMaxAttachmentSizeBytes",
-    "getMaxFileSizeBytes",
-    "getAttachmentSizeLimit",
-    "getUploadSizeLimit",
-    "maxFileSize",
-  ];
-
   const seen = new Set<object>();
   const propSets = [
     ["getUserMaxFileSize"],
@@ -303,10 +397,17 @@ function patchClientSizeLimits(unpatches: Array<() => void>) {
     ["getMaxAttachmentSizeBytes"],
     ["getMaxFileSizeBytes"],
     ["getAttachmentSizeLimit"],
+    ["getFileSizeLimit"],
+    ["getMaxUploadSize"],
     ["maxFileSize"],
     ["canUseIncreasedAttachmentSize"],
     ["getPremiumType", "getMaxFileSize"],
     ["PremiumTypes", "getMaxFileSize"],
+    ["MAX_FILE_SIZE"],
+    ["NitroMaxFileSize"],
+    ["hasFilesExceedingLimit"],
+    ["isFileTooLarge"],
+    ["exceedsMaxFileSize"],
   ];
 
   for (const props of propSets) {
@@ -314,63 +415,114 @@ function patchClientSizeLimits(unpatches: Array<() => void>) {
       const mod = findByProps(...props);
       if (!mod || seen.has(mod)) continue;
       seen.add(mod);
+      patchSizeModule(mod, unpatches);
+    } catch {}
+  }
 
-      for (const key of sizeKeys) {
-        if (typeof mod[key] === "function") {
-          unpatches.push(
-            instead(key, mod, function () {
-              return BIG;
-            })
-          );
-        } else if (typeof mod[key] === "number") {
-          try {
-            mod[key] = BIG;
-          } catch {}
-        }
+  // Named modules on some Bunny/Revenge builds.
+  try {
+    const metro = require("@vendetta/metro") as any;
+    const findByName = metro?.findByName;
+    if (typeof findByName === "function") {
+      for (const name of [
+        "FileUploadUtils",
+        "UploadUtils",
+        "AttachmentUtils",
+        "PremiumUtils",
+        "NativeUtils",
+      ]) {
+        try {
+          const mod = findByName(name) || findByName(name, false);
+          if (mod && !seen.has(mod)) {
+            seen.add(mod);
+            patchSizeModule(mod, unpatches);
+          }
+        } catch {}
       }
+    }
+  } catch {}
 
-      if (typeof mod.canUseIncreasedAttachmentSize === "function") {
+  if (!externalEnabled()) return;
+
+  // Alerts / action sheets / bottom sheets that upsell Nitro for big files.
+  const sheetKeys = [
+    ["openAlert", "dismissAlert"],
+    ["show", "close"],
+    ["show", "dismiss"],
+    ["openLazy", "hideActionSheet"],
+    ["openLazy", "close"],
+    ["open", "hideActionSheet"],
+    ["showActionSheet"],
+    ["openBottomSheet", "closeBottomSheet"],
+    ["openSheet", "closeSheet"],
+  ];
+  for (const props of sheetKeys) {
+    try {
+      const mod = findByProps(...props);
+      if (!mod) continue;
+      for (const method of props) {
+        if (typeof mod[method] !== "function") continue;
+        // Don't block hide/close — only open/show paths.
+        if (/hide|close|dismiss/i.test(method)) continue;
         unpatches.push(
-          instead("canUseIncreasedAttachmentSize", mod, function () {
-            return true;
+          instead(method, mod, function (args, orig) {
+            // openLazy(promise, key, props) — key often names the upsell.
+            const keyArg = typeof args?.[1] === "string" ? args[1] : "";
+            if (
+              looksLikeSizeUpsell(keyArg) ||
+              looksLikeSizeUpsell(args)
+            ) {
+              console.log("[AutoCompress] suppressed size UI via", method, keyArg);
+              return null;
+            }
+            return orig.apply(this, args);
           })
         );
       }
     } catch {}
   }
 
-  // Kill the "file is too large" / Nitro upsell modal if it still fires.
-  if (!externalEnabled()) return;
-  const alertKeys = [
-    ["openAlert", "dismissAlert"],
-    ["show", "close"],
-    ["show", "dismiss"],
-  ];
-  for (const props of alertKeys) {
-    try {
-      const Alerts = findByProps(...props);
-      const method = props[0];
-      if (!Alerts || typeof Alerts[method] !== "function") continue;
+  // RN Alert.alert("File too large", ...)
+  try {
+    const Alert = (ReactNative as any)?.Alert;
+    if (Alert && typeof Alert.alert === "function") {
       unpatches.push(
-        instead(method, Alerts, function (args, orig) {
-          try {
-            const blob = JSON.stringify(args?.[0] ?? args ?? "");
-            if (
-              /too large|file size|attachment size|upload size|500\s*MB|25\s*MB|10\s*MB|nitro/i.test(
-                blob
-              ) &&
-              /file|video|attachment|upload|size/i.test(blob)
-            ) {
-              console.log("[AutoCompress] suppressed size alert");
-              return null;
-            }
-          } catch {}
+        instead("alert", Alert, function (args, orig) {
+          if (looksLikeSizeUpsell(args)) {
+            console.log("[AutoCompress] suppressed RN Alert size popup");
+            return null;
+          }
           return orig.apply(this, args);
         })
       );
-      break;
-    } catch {}
-  }
+    }
+  } catch {}
+
+  // Flux path used on some builds before CloudUpload starts.
+  try {
+    const Flux =
+      findByProps("dispatch", "subscribe") ||
+      findByProps("dirtyDispatch", "dispatch");
+    if (Flux && typeof Flux.dispatch === "function") {
+      unpatches.push(
+        before("dispatch", Flux, (args) => {
+          const action = args?.[0];
+          const type = String(action?.type ?? "");
+          if (/UPLOAD_ATTACHMENT|ADD_FILES|FILE_UPLOAD/i.test(type)) {
+            inflateUploadLimits(action);
+            inflateUploadLimits(action?.files);
+            inflateUploadLimits(action?.uploads);
+          }
+          if (
+            looksLikeSizeUpsell(action) &&
+            /UPSELL|NITRO|FILE_SIZE|MAX_FILE|PREMIUM/i.test(type)
+          ) {
+            args[0] = { type: "AUTOCOMPRESS_SUPPRESS_SIZE_UPSELL" };
+          }
+        })
+      );
+    }
+  } catch {}
 }
 
 export function patchUploader(): () => void {
@@ -436,8 +588,9 @@ export function patchUploader(): () => void {
     const uploadModule = findByProps("uploadLocalFiles");
     if (uploadModule?.uploadLocalFiles) {
       unpatches.push(
-        instead("uploadLocalFiles", uploadModule, function (args, orig) {
+        instead("uploadLocalFiles", uploadModule, async function (args, orig) {
           const bag = args?.[0];
+          inflateUploadLimits(bag);
           const key = bag?.items
             ? "items"
             : bag?.files
@@ -452,7 +605,6 @@ export function patchUploader(): () => void {
               : null;
           if (!Array.isArray(files)) return orig.apply(this, args);
 
-          const settings = ensureSettings();
           const hardLimit = Math.min(maxBytes(), 24.5 * MB);
           const keep: any[] = [];
           const external: any[] = [];
@@ -468,17 +620,17 @@ export function patchUploader(): () => void {
               snap = captureSnapshot(media);
               media[SNAP_KEY] = snap;
             } catch {}
-            const size = getUploadSize(media) || snap?.size || 0;
-            const video = isVideoUpload(media);
-            const image = isImageUpload(media);
-            const cares =
-              (settings.compressVideos && video) ||
-              (settings.compressImages && image);
-            if (
-              externalEnabled() &&
-              cares &&
-              size > hardLimit
-            ) {
+            // Size is often 0 here — resolve before Discord's popup path.
+            let size = getUploadSize(media) || snap?.size || 0;
+            if (size <= 0) {
+              try {
+                size = (await resolveUploadSize(media)) || 0;
+              } catch {}
+              if (size > 0 && snap) snap.size = size;
+            }
+            // Any oversized file → Gofile (not only videos/images with compress on).
+            // That skips Discord's Nitro / free-tier size modal entirely.
+            if (externalEnabled() && size > hardLimit) {
               external.push({ media, size, snap });
             } else {
               keep.push(file);
@@ -512,8 +664,32 @@ export function patchUploader(): () => void {
     console.warn("[AutoCompress] uploadLocalFiles hook failed:", e);
   }
 
+  // Extra entry points some Discord builds use before uploadLocalFiles.
+  for (const props of [
+    ["addFiles"],
+    ["addFile"],
+    ["createUploads"],
+    ["createUpload"],
+    ["setUploads"],
+  ] as string[][]) {
+    try {
+      const mod = findByProps(...props);
+      const key = props[0];
+      if (!mod || typeof mod[key] !== "function") continue;
+      unpatches.push(
+        before(key, mod, (args) => {
+          inflateUploadLimits(args?.[0]);
+          inflateUploadLimits(args?.[1]);
+        })
+      );
+      hooked = true;
+    } catch {}
+  }
+
   if (!hooked) {
     toast("AutoCompress: no upload hooks found (Discord update?)");
+  } else {
+    console.log("[AutoCompress] size-popup patches armed");
   }
 
   return () => {
