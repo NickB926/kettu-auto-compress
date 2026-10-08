@@ -1,6 +1,6 @@
 {
   "name": "AutoCompress",
-  "description": "Oversized → Gofile; real byte progress when available. v3.2",
+  "description": "Oversized → Gofile; skips Discord size popup. v3.3",
   "authors": [
     {
       "name": "NickB926",

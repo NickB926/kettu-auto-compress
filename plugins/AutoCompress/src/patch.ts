@@ -276,43 +276,101 @@ async function handleCompress(
   }
 }
 
+/**
+ * Discord shows the Nitro / free-tier size modal before our upload hook runs.
+ * Raise every client-side size check so that popup never appears; oversized
+ * files still go through handleCompress → Gofile.
+ */
 function patchClientSizeLimits(unpatches: Array<() => void>) {
-  const BIG = 500 * MB;
+  // Far above Nitro's 500 MB so Discord never blocks the attach flow.
+  const BIG = 50 * 1024 * MB;
+  const sizeKeys = [
+    "getUserMaxFileSize",
+    "getMaxFileSize",
+    "getMaxAttachmentSize",
+    "getMaxAttachmentSizeBytes",
+    "getMaxFileSizeBytes",
+    "getAttachmentSizeLimit",
+    "getUploadSizeLimit",
+    "maxFileSize",
+  ];
+
+  const seen = new Set<object>();
   const propSets = [
     ["getUserMaxFileSize"],
     ["getMaxFileSize"],
     ["getMaxAttachmentSize"],
     ["getMaxAttachmentSizeBytes"],
+    ["getMaxFileSizeBytes"],
+    ["getAttachmentSizeLimit"],
     ["maxFileSize"],
+    ["canUseIncreasedAttachmentSize"],
+    ["getPremiumType", "getMaxFileSize"],
+    ["PremiumTypes", "getMaxFileSize"],
   ];
 
   for (const props of propSets) {
     try {
       const mod = findByProps(...props);
-      if (!mod) continue;
-      for (const key of props) {
-        if (typeof mod[key] !== "function") continue;
+      if (!mod || seen.has(mod)) continue;
+      seen.add(mod);
+
+      for (const key of sizeKeys) {
+        if (typeof mod[key] === "function") {
+          unpatches.push(
+            instead(key, mod, function () {
+              return BIG;
+            })
+          );
+        } else if (typeof mod[key] === "number") {
+          try {
+            mod[key] = BIG;
+          } catch {}
+        }
+      }
+
+      if (typeof mod.canUseIncreasedAttachmentSize === "function") {
         unpatches.push(
-          instead(key, mod, function () {
-            return BIG;
+          instead("canUseIncreasedAttachmentSize", mod, function () {
+            return true;
           })
         );
       }
     } catch {}
   }
 
-  try {
-    const premium =
-      findByProps("canUseIncreasedAttachmentSize") ||
-      findByProps("getPremiumType", "getMaxFileSize");
-    if (premium && typeof premium.getMaxFileSize === "function") {
+  // Kill the "file is too large" / Nitro upsell modal if it still fires.
+  if (!externalEnabled()) return;
+  const alertKeys = [
+    ["openAlert", "dismissAlert"],
+    ["show", "close"],
+    ["show", "dismiss"],
+  ];
+  for (const props of alertKeys) {
+    try {
+      const Alerts = findByProps(...props);
+      const method = props[0];
+      if (!Alerts || typeof Alerts[method] !== "function") continue;
       unpatches.push(
-        instead("getMaxFileSize", premium, function () {
-          return BIG;
+        instead(method, Alerts, function (args, orig) {
+          try {
+            const blob = JSON.stringify(args?.[0] ?? args ?? "");
+            if (
+              /too large|file size|attachment size|upload size|500\s*MB|25\s*MB|10\s*MB|nitro/i.test(
+                blob
+              ) &&
+              /file|video|attachment|upload|size/i.test(blob)
+            ) {
+              console.log("[AutoCompress] suppressed size alert");
+              return null;
+            }
+          } catch {}
+          return orig.apply(this, args);
         })
       );
-    }
-  } catch {}
+      break;
+    } catch {}
+  }
 }
 
 export function patchUploader(): () => void {
@@ -378,23 +436,74 @@ export function patchUploader(): () => void {
     const uploadModule = findByProps("uploadLocalFiles");
     if (uploadModule?.uploadLocalFiles) {
       unpatches.push(
-        before("uploadLocalFiles", uploadModule, (args) => {
+        instead("uploadLocalFiles", uploadModule, function (args, orig) {
           const bag = args?.[0];
-          const files =
-            bag?.items ??
-            bag?.files ??
-            bag?.uploads ??
-            (Array.isArray(bag) ? bag : null);
-          if (!Array.isArray(files)) return;
+          const key = bag?.items
+            ? "items"
+            : bag?.files
+              ? "files"
+              : bag?.uploads
+                ? "uploads"
+                : null;
+          const files = key
+            ? bag[key]
+            : Array.isArray(bag)
+              ? bag
+              : null;
+          if (!Array.isArray(files)) return orig.apply(this, args);
+
+          const settings = ensureSettings();
+          const hardLimit = Math.min(maxBytes(), 24.5 * MB);
+          const keep: any[] = [];
+          const external: any[] = [];
 
           for (const file of files) {
             const media = file?.file ?? file;
-            if (!media) continue;
+            if (!media) {
+              keep.push(file);
+              continue;
+            }
+            let snap: FileSnapshot | null = null;
             try {
-              media[SNAP_KEY] = captureSnapshot(media);
+              snap = captureSnapshot(media);
+              media[SNAP_KEY] = snap;
             } catch {}
-            resolveUploadSize(media).catch(() => {});
+            const size = getUploadSize(media) || snap?.size || 0;
+            const video = isVideoUpload(media);
+            const image = isImageUpload(media);
+            const cares =
+              (settings.compressVideos && video) ||
+              (settings.compressImages && image);
+            if (
+              externalEnabled() &&
+              cares &&
+              size > hardLimit
+            ) {
+              external.push({ media, size, snap });
+            } else {
+              keep.push(file);
+            }
           }
+
+          for (const item of external) {
+            tryExternal(
+              item.media,
+              item.size,
+              item.snap,
+              async () => null,
+              []
+            ).catch((e) =>
+              console.warn("[AutoCompress] early Gofile failed:", e)
+            );
+          }
+
+          if (external.length && keep.length === 0) {
+            // All files handled via Gofile — skip Discord upload entirely.
+            return null;
+          }
+          if (key && bag) bag[key] = keep;
+          else if (Array.isArray(args[0])) args[0] = keep;
+          return orig.apply(this, args);
         })
       );
       hooked = true;
