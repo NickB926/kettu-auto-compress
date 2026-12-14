@@ -1,4 +1,56 @@
+import { findByProps } from "@vendetta/metro";
+import { toasts } from "@vendetta/metro/common";
 import { showToast } from "@vendetta/ui/toasts";
+
+/**
+ * Newer Discord (359+) queues toasts: each one waits for the previous to finish.
+ * One progress toast per second piled up dozens that kept playing after the
+ * upload was done. All progress toasts share this toastKey, so a new one replaces
+ * the queued one instead of lining up, and clearProgress() drops what's left.
+ */
+const PROGRESS_KEY = "autocompress-progress";
+const SURFACE = "app";
+
+function toastStore(): any {
+  try {
+    return findByProps("useToastStore", "popToast");
+  } catch {
+    return null;
+  }
+}
+
+function showProgressToast(msg: string) {
+  const T = toastStore();
+  if (T?.useToastStore && typeof (toasts as any)?.open === "function") {
+    (toasts as any).open(PROGRESS_KEY, {
+      key: PROGRESS_KEY,
+      toastKey: PROGRESS_KEY,
+      text: msg,
+      content: msg,
+    });
+    return;
+  }
+  showToast(msg); // older Discord without the toast queue
+}
+
+function dropProgressToasts() {
+  try {
+    const T = toastStore();
+    const store = T?.useToastStore;
+    if (!store?.getState) return;
+    const s = store.getState();
+    const queued: any[] = s.queuedToastsMap?.get?.(SURFACE) ?? [];
+    const kept = queued.filter((e) => e?.toast?.toastKey !== PROGRESS_KEY);
+    if (kept.length !== queued.length) {
+      const q = new Map(s.queuedToastsMap);
+      q.set(SURFACE, kept);
+      store.setState({ queuedToastsMap: q });
+    }
+    if (s.currentToastMap?.get?.(SURFACE)?.toast?.toastKey === PROGRESS_KEY) {
+      T.popToast(SURFACE);
+    }
+  } catch {}
+}
 
 import type { ProgressInfo } from "./external";
 import { formatEta, formatProgressBar } from "./external";
@@ -62,13 +114,14 @@ export function reportProgress(info: ProgressInfo | null) {
   lastToastAt = now;
   lastToastKey = key;
   try {
-    showToast(msg);
+    showProgressToast(msg);
   } catch {}
 }
 
 export function clearProgress() {
   lastInfo = null;
   lastToastKey = "";
+  dropProgressToasts();
   try {
     listener?.(null);
   } catch {}
